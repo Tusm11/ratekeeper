@@ -17,6 +17,31 @@ func main() {
 		w.Header().Set("Content-Type", "application/json") // Set the response content type to JSON.
 		json.NewEncoder(w).Encode(map[string]string{"status":"ok"})
 	})
+	import (
+    // ... existing imports
+    "github.com/Tusm11/ratekeeper/internal/config"
+    "github.com/Tusm11/ratekeeper/internal/limiter"
+)
+
+func main() {
+    port := config.StringEnv("PORT", "8080")
+
+    limCfg := limiter.Config{
+        Algorithm:     config.StringEnv("ALGO", "fixed_window"),
+        SweepInterval: config.DurationEnv("SWEEP_INTERVAL", 1*time.Minute),
+        Retention:     config.DurationEnv("RETENTION", 10*time.Minute),
+    }
+
+    lim, closeLim, err := limiter.New(limCfg)
+    if err != nil {
+        log.Fatalf("limiter init: %v", err)
+    }
+    defer closeLim()
+
+    log.Printf("algorithm=%s sweep=%s retention=%s", limCfg.Algorithm, limCfg.SweepInterval, limCfg.Retention)
+
+    // ... rest of main (mux, server, shutdown) stays unchanged
+}
 	server := &http.Server{
 		Addr: ":8080", // Set the server address to listen on port 8080. // '&http.Server' is a struct that represents an HTTP server in Go. It contains various fields that can be configured to customize the behavior of the server.
 		Handler: mux, // Assign the request multiplexer as the handler for incoming requests.

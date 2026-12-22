@@ -1,45 +1,98 @@
 package limiter
 
 import (
-	"context"
-	"time"
-	"sync"
+    "context"
+    "sync"
+    "time"
 )
-type bucket struct{
-	count int // Represents the number of requests made in the current time window.
-	windowStart time.Time // Represents the start time of the current time window.
+
+type bucket struct {
+    count       int
+    windowStart time.Time
 }
 
-type FixedWindow struct{
-	mu sync.Mutex // A mutex to ensure thread-safe access to the buckets map.
-	buckets map[string]*bucket // A map that associates keys with their corresponding buckets.
-	now func() time.Time // A function that returns the current time. This allows for easier testing and mocking of time.
+type FixedWindow struct {
+    mu      sync.Mutex
+    buckets map[string]*bucket
+    now     func() time.Time
+
+    // Sweeper lifecycle.
+    stopSweeper   context.CancelFunc
+    sweeperDone   chan struct{}
+    sweepInterval time.Duration
 }
 
-func NewFixedWindow() *FixedWindow{
-	return &FixedWindow{
-		buckets: make(map[string]*bucket), // Initialize the buckets map.
-		now: time.Now, // Set the now function to the current time.
-	}
+// NewFixedWindow constructs a FixedWindow and starts a background sweeper
+// that evicts buckets whose window ended more than `retention` ago.
+// Call Close to stop the sweeper before discarding the limiter.
+func NewFixedWindow(sweepInterval, retention time.Duration) *FixedWindow {
+    ctx, cancel := context.WithCancel(context.Background())
+
+    f := &FixedWindow{
+        buckets:       make(map[string]*bucket),
+        now:           time.Now,
+        stopSweeper:   cancel,
+        sweeperDone:   make(chan struct{}),
+        sweepInterval: sweepInterval,
+    }
+
+    go f.runSweeper(ctx, retention)
+    return f
 }
 
-func (fw *FixedWindow) Allow(ctx context.Context, key string, limit int, window time.Duration) (Result, error){
-	fw.mu.Lock() // Lock the mutex to ensure thread-safe access to the buckets map.
-	defer fw.mu.Unlock() // Defer the unlocking of the mutex to ensure it is released after the function completes.
+func (f *FixedWindow) runSweeper(ctx context.Context, retention time.Duration) {
+    defer close(f.sweeperDone)
 
-	now:= fw.now() // Get the current time using the now function.
-	b, ok:= fw.buckets[key] // Retrieve the bucket associated with the given key from the buckets map.
-	if !ok || now.Sub(b.windowStart) >= window { // If the bucket does not exist or the current time exceeds the window duration,
-		b= &bucket{ // create a new bucket.
-		fw.buckets[key]= b // Store the new bucket in the buckets map.
-	}
+    ticker := time.NewTicker(f.sweepInterval)
+    defer ticker.Stop()
 
-	resetAt:= b.windowStart.Add(window) // Calculate the time when the rate limit will reset.
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case <-ticker.C:
+            f.sweep(retention)
+        }
+    }
+}
 
-	if b.count < limit { // If the count of requests in the bucket is less than the limit,
-		return Result{Allowed: false, Remianing: 0, ResetAt: resetAt}, nil // return a Result indicating that the request is allowed, along with the remaining requests and reset time.
-	}
+func (f *FixedWindow) sweep(retention time.Duration) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
 
-	b.count++ // Increment the count of requests in the bucket.
-	return Result{Allowed: true, Remaining: limit - b.count, ResetAt: resetAt}, nil // Return a Result indicating that the request is allowed, along with the remaining requests and reset time.
+    cutoff := f.now().Add(-retention)
+    for key, b := range f.buckets {
+        if b.windowStart.Before(cutoff) {
+            delete(f.buckets, key)
+        }
+    }
+}
+
+// Close stops the background sweeper and waits for it to exit.
+// Safe to call once; a second call will panic (context already cancelled).
+func (f *FixedWindow) Close() error {
+    f.stopSweeper()
+    <-f.sweeperDone
+    return nil
+}
+
+func (f *FixedWindow) Allow(ctx context.Context, key string, limit int, window time.Duration) (Result, error) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
+
+    now := f.now()
+    b, ok := f.buckets[key]
+    if !ok || now.Sub(b.windowStart) >= window {
+        b = &bucket{count: 0, windowStart: now}
+        f.buckets[key] = b
+    }
+
+    resetAt := b.windowStart.Add(window)
+
+    if b.count >= limit {
+        return Result{Allowed: false, Remaining: 0, ResetAt: resetAt}, nil
+    }
+
+    b.count++
+    return Result{Allowed: true, Remaining: limit - b.count, ResetAt: resetAt}, nil
 }
