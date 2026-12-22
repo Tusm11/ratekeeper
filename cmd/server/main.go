@@ -1,78 +1,162 @@
-package main // This is the main package for the server application.
+package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
-	"context"
-	"errors" // Import necessary packages for HTTP handling, logging, context management, error handling, OS signal handling, and time management.
-	"os" // Import the "os" package for operating system functionality.
-	"os/signal" // Import the "os/signal" package for handling OS signals.
-	"syscall" // Import the "syscall" package for low-level system call functionality.
-	"time" // Import the "time" package for time-related functionality.
-)
-func main() {
-	mux:=http.NewServeMux() // Create a new HTTP request multiplexer (router).
-	mux.HandleFunc("GET /healthz", func (w http.ResponseWriter, r *http.Request){
-		w.Header().Set("Content-Type", "application/json") // Set the response content type to JSON.
-		json.NewEncoder(w).Encode(map[string]string{"status":"ok"})
-	})
-	import (
-    // ... existing imports
-    "github.com/Tusm11/ratekeeper/internal/config"
-    "github.com/Tusm11/ratekeeper/internal/limiter"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/Tusm11/ratekeeper/internal/config"
+	"github.com/Tusm11/ratekeeper/internal/limiter"
+	"github.com/Tusm11/ratekeeper/internal/store"
 )
 
-func main() {
-    port := config.StringEnv("PORT", "8080")
-
-    limCfg := limiter.Config{
-        Algorithm:     config.StringEnv("ALGO", "fixed_window"),
-        SweepInterval: config.DurationEnv("SWEEP_INTERVAL", 1*time.Minute),
-        Retention:     config.DurationEnv("RETENTION", 10*time.Minute),
-    }
-
-    lim, closeLim, err := limiter.New(limCfg)
-    if err != nil {
-        log.Fatalf("limiter init: %v", err)
-    }
-    defer closeLim()
-
-    log.Printf("algorithm=%s sweep=%s retention=%s", limCfg.Algorithm, limCfg.SweepInterval, limCfg.Retention)
-
-    // ... rest of main (mux, server, shutdown) stays unchanged
+type checkRequest struct {
+	Key    string `json:"key"`
+	Limit  int    `json:"limit"`
+	Window string `json:"window"` // e.g. "1s", "1m", "1h"
 }
-	server := &http.Server{
-		Addr: ":8080", // Set the server address to listen on port 8080. // '&http.Server' is a struct that represents an HTTP server in Go. It contains various fields that can be configured to customize the behavior of the server.
-		Handler: mux, // Assign the request multiplexer as the handler for incoming requests.
-		ReadheadTimeout: 5 * time.Second, // Set the read timeout for incoming requests to 5 seconds.
+
+type checkResponse struct {
+	Allowed   bool      `json:"allowed"`
+	Remaining int       `json:"remaining"`
+	ResetAt   time.Time `json:"reset_at"`
+}
+
+func main() {
+	// ---- config ----
+	port := config.StringEnv("PORT", "8080")
+	redisURL := config.StringEnv("REDIS_URL", "")
+	redisKeyPrefix := config.StringEnv("REDIS_KEY_PREFIX", "ratekeeper:tb")
+	redisTTL := config.DurationEnv("REDIS_TTL", 1*time.Hour)
+
+	// ---- redis (optional) ----
+	var redisClient *redis.Client
+	if redisURL != "" {
+		initCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		c, closeRedis, err := store.NewRedis(initCtx, redisURL)
+		cancel()
+		if err != nil {
+			log.Fatalf("redis init: %v", err)
+		}
+		defer closeRedis()
+		redisClient = c
+		log.Printf("connected to redis at %s", redisURL)
 	}
-	//starting the server in a goroutine so that it doesn't block the graceful shutdown handling below
-	serverErr:= make(chan error, 1) // Create a channel to receive server errors.
-	go func(){
-		log.Println("Starting server on port 8080") // Log a message indicating that the server is starting.
-		if err:= server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) { // Start the server and check for errors. If the error is not related to server closure, send it to the serverErr channel.
-			serverErr<- err // Send the error to the serverErr channel.
+
+	// ---- limiter ----
+	limCfg := limiter.Config{
+		Algorithm:      config.StringEnv("ALGO", "fixed_window"),
+		SweepInterval:  config.DurationEnv("SWEEP_INTERVAL", 1*time.Minute),
+		Retention:      config.DurationEnv("RETENTION", 10*time.Minute),
+		RedisClient:    redisClient,
+		RedisKeyPrefix: redisKeyPrefix,
+		RedisTTL:       redisTTL,
+	}
+
+	lim, closeLim, err := limiter.New(limCfg)
+	if err != nil {
+		log.Fatalf("limiter init: %v", err)
+	}
+	defer closeLim()
+
+	log.Printf("algorithm=%s sweep=%s retention=%s",
+		limCfg.Algorithm, limCfg.SweepInterval, limCfg.Retention)
+
+	// ---- routes ----
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if redisClient != nil {
+			pingCtx, cancel := context.WithTimeout(r.Context(), 300*time.Millisecond)
+			defer cancel()
+			if err := redisClient.Ping(pingCtx).Err(); err != nil {
+				http.Error(w, "redis unreachable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+	})
+
+	mux.HandleFunc("POST /v1/check", func(w http.ResponseWriter, r *http.Request) {
+		var req checkRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if req.Key == "" || req.Limit <= 0 || req.Window == "" {
+			http.Error(w, "key, limit, window required", http.StatusBadRequest)
+			return
+		}
+
+		window, err := time.ParseDuration(req.Window)
+		if err != nil {
+			http.Error(w, "invalid window duration", http.StatusBadRequest)
+			return
+		}
+
+		res, err := lim.Allow(r.Context(), req.Key, req.Limit, window)
+		if err != nil {
+			log.Printf("limiter error: %v", err)
+			http.Error(w, "limiter error", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if !res.Allowed {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+		json.NewEncoder(w).Encode(checkResponse{
+			Allowed:   res.Allowed,
+			Remaining: res.Remaining,
+			ResetAt:   res.ResetAt,
+		})
+	})
+
+	// ---- server ----
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Printf("listening on :%s", port)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
 		}
 	}()
 
-	//wait for shutddown signal or server error
-	shutdown := make(chan os.Signal, 1) // Create a channel to receive OS signals for graceful shutdown.
+	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
 
-	select{
-		case err:= <- serverErr: // Wait for a server error.
-			log.Fatalf("Server error: %v", err) // Log the server error and exit the program.
-	case sig:=<- shutdown: // Wait for a shutdown signal.
-		log.Printf("Received signal %v, shutting down gracefully...", sig) // Log the received shutdown signal.
+	select {
+	case err := <-serverErr:
+		log.Fatalf("server failed: %v", err)
+	case sig := <-shutdown:
+		log.Printf("received %s, shutting down", sig)
 	}
 
-	//give in-flight requests(in-flight requests are requests that are currently being processed by the server) upto 10 secs to finish
-	defer cancel() // Ensure that the context is canceled when the function exits.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // Create a context with a timeout of 10 seconds for graceful shutdown.
-	if err:=server.Shutdown(ctx); err!=nil{ // Attempt to gracefully shut down the server using the context.
-		log.Fatalf("Server shutdown failed: %v", err) // Log any errors that occur during shutdown and exit the program.
-	}else{
-		log.Println("Server shutdown gracefully") // Log a message indicating that the server has shut down gracefully.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
+		log.Printf("graceful shutdown failed: %v", err)
+	} else {
+		log.Println("shutdown complete")
 	}
 }

@@ -1,17 +1,20 @@
 package limiter
 
 import (
-	"context" // Import the "context" package for context management.
-	"time" // Import the "time" package for time-related functionality.
+	"context"
+	"time"
 )
 
-type Result struct{
-	Allowed bool // Indicates whether the request is allowed or not.
-	Remianing int // Represents the remaining number of requests allowed in the current time window.
-	ResetAfter time.Time // Represents the time after which the rate limit will reset.
-
+// Result is what a limiter returns for a single Allow check.
+type Result struct {
+	Allowed   bool      // Whether the request was allowed.
+	Remaining int       // Requests still allowed in the current window/budget.
+	ResetAt   time.Time // When remaining budget resets (or next token becomes available).
 }
 
-type Limiter interface{
-	Allow(ctx context.Context, key string, limit int, window time.Duration) (Result, error) // Allow checks if a request is allowed based on the rate limit for the given key. It returns a Result struct and an error if any.
-	
+// Limiter is the contract every algorithm (fixed window, sliding window log,
+// sliding window counter, token bucket, etc.) satisfies. Different
+// implementations may back their state in memory, Redis, or anywhere else.
+type Limiter interface {
+	Allow(ctx context.Context, key string, limit int, window time.Duration) (Result, error)
+}
